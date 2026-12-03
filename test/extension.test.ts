@@ -1,6 +1,7 @@
 import { access, appendFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -494,6 +495,89 @@ describe('model use', () => {
   };
 
   const [copilot, agentHost] = ['github.copilot.chat.agentDebugLog.fileLogging.enabled', 'chat.agentHost.agentDebugLog.enabled'];
+
+  function usageStore(home: string, eventIds = true) {
+    vi.stubEnv('COPILOT_HOME', home);
+    const store = new DatabaseSync(join(home, 'session-store.db'));
+    store.exec(`CREATE TABLE assistant_usage_events (id INTEGER PRIMARY KEY, session_id TEXT,
+      ${eventIds ? 'event_id TEXT,' : ''} model TEXT, total_nano_aiu INTEGER, created_at TEXT)`);
+    return store;
+  }
+
+  async function nextModelScan() {
+    await settled();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await nextPoll();
+  }
+
+  it('shows billed harness calls in their VS Code sessions, including calls also written to the agent log', async () => {
+    fakeTimers(new Date(2026, 8, 23, 16));
+    const home = await folder();
+    const store = usageStore(home);
+    try {
+      const insert = store.prepare('INSERT INTO assistant_usage_events VALUES (NULL, ?, ?, ?, ?, ?)');
+      const ts = new Date(Date.now() - 1000).toISOString();
+      const event = '12345678-0001-4000-8000-000000000000';
+      insert.run('sdk-a', event, 'opus', 4e9, ts);
+      // Event IDs are unique within each SDK session.
+      insert.run('sdk-b', event, 'opus', 2e9, ts);
+      insert.run('sdk-b', '12345678-0003', 'luna', 6e9, ts);
+      insert.run('terminal', '12345678-0004', 'other', 20e9, ts);
+      insert.run('sdk-a', '12345678-0005', 'older', 20e9, new Date(2026, 7, 31, 23, 59).toISOString());
+      const log = { kind: 'modelCall', sdkSessionId: 'sdk-a', eventId: event, model: 'opus', totalNanoAiu: 4e9, ts };
+      const { root, context, state } = await start({ debugLogs: { 'agentHostUsage/window-a.jsonl': JSON.stringify(log) + '\n' } });
+      for (const id of ['sdk-a', 'sdk-b']) await mkdir(join(root, 'agentSessionData', id), { recursive: true });
+      await nextModelScan();
+      expect(hover()).toContain(row('1. opus', '2', '3', '50%'));
+      expect(hover()).toContain(row('2. luna', '1', '6', '50%'));
+      expect(hover()).not.toMatch(/older|other/);
+
+      // Another billed call arrives in the same SDK session under its own ID.
+      insert.run('sdk-a', '12345678-0006', 'opus', 6e9, ts);
+      await nextModelScan();
+      expect(hover()).toContain(row('1. opus', '2', '6', '66.7%'));
+
+      // VS Code logs a second turn's total of 6 as a rise of only 2 from the first turn.
+      await appendFile(join(root, 'User', 'agentHostUsage', 'window-a.jsonl'),
+        JSON.stringify({ ...log, eventId: '12345678-0006', totalNanoAiu: 6e9 }) + '\n');
+      await nextModelScan();
+      expect(hover()).toContain(row('1. opus', '2', '6', '66.7%'));
+
+      // VS Code can remove a session's usage log before the next reload.
+      for (const subscription of context.subscriptions) subscription.dispose();
+      const restart = await start({ state: { models: state.get('models') } });
+      for (const id of ['sdk-a', 'sdk-b']) await mkdir(join(restart.root, 'agentSessionData', id), { recursive: true });
+      await nextModelScan();
+      expect(hover()).toContain(row('1. opus', '2', '6', '66.7%'));
+    } finally {
+      store.close();
+    }
+  });
+
+  it.each(['a fresh install', 'an upgrade from 0.1.3'])('shows a store without event IDs on %s', async (install) => {
+    fakeTimers(new Date(2026, 8, 23, 16));
+    const home = await folder();
+    const ts = new Date(Date.now() - 1000).toISOString();
+    const store = usageStore(home, false);
+    try {
+      const insert = store.prepare('INSERT INTO assistant_usage_events VALUES (NULL, ?, ?, ?, ?)');
+      insert.run('sdk-a', 'opus', 3e9, ts);
+      insert.run('sdk-b', 'luna', 1e9, ts);
+    } finally {
+      store.close();
+    }
+    const log = { kind: 'modelCall', sdkSessionId: 'sdk-b', eventId: '12345678-0001-4111-8111-000000000001', model: 'luna', totalNanoAiu: 1e9, ts };
+    const state = install === 'an upgrade from 0.1.3' ? { models: {
+      month: '2026-09', readAt: Date.now(), models: { luna: { nano: 1e9, chats: ['window-b'] } },
+      seen: { 'window-b': ['12345678-0001'] },
+    } } : undefined;
+    const { root } = await start({ state, debugLogs: { 'agentHostUsage/window-b.jsonl': JSON.stringify(log) + '\n' } });
+    for (const id of ['sdk-a', 'sdk-b']) await mkdir(join(root, 'agentSessionData', id), { recursive: true });
+    await nextModelScan();
+    expect(hover()).toContain(row('1. opus', '1', '3', '75%'));
+    expect(hover()).toContain(row('2. luna', '1', '1', '25%'));
+  });
+
   /** A profile's globalState. */
   const memento = () => {
     const values = new Map<string, unknown>();
@@ -584,5 +668,62 @@ describe('model use', () => {
     await nextPoll();
     await nextPoll();
     expect(hover()).toContain('2. gpt-6-astra');
+  });
+
+  it('keeps a deleted chat’s billed credits across a reload until the month ends', async () => {
+    fakeTimers(new Date(2026, 8, 30, 12));
+    const home = await folder();
+    const session = join(home, 'agentSessionData', 'chat-a');
+    const storage = join(home, 'User', 'globalStorage', 'credits');
+    await mkdir(session, { recursive: true });
+    const store = usageStore(home);
+    try {
+      store.prepare("INSERT INTO assistant_usage_events VALUES (1, 'chat-a', 'event-a', 'opus', 4000000000, ?)")
+        .run(new Date(Date.now() - 1000).toISOString());
+      const { state, context } = await start({ storage });
+      await nextPoll();
+      const billed = row('1. opus', '1', '4', '100%');
+      expect(hover()).toContain(billed);
+
+      store.exec("DELETE FROM assistant_usage_events WHERE session_id = 'chat-a'");
+      await rm(session, { recursive: true });
+      for (const subscription of context.subscriptions) subscription.dispose();
+      await start({ storage, state: Object.fromEntries(state) });
+      await nextPoll();
+      expect(hover()).toContain(billed);
+
+      vi.setSystemTime(new Date(2026, 9, 1, 1));
+      await nextPoll();
+      await nextPoll();
+      expect(hover()).not.toContain('1. opus');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('keeps a deleted chat another window saved after this window started', async () => {
+    fakeTimers(new Date(2026, 8, 23, 16));
+    const home = await folder();
+    const storage = join(home, 'User', 'globalStorage', 'credits');
+    const active = await start({ storage });
+    await settled();
+    // VS Code delivers this update to globalState after activation. The deleted chat has no files left.
+    active.state.set('models', { month: '2026-09', agents: {
+      'deleted-chat': { chat: 'deleted-chat', calls: {}, billed: { opus: 4e9 } },
+    } });
+    await mkdir(join(home, 'agentSessionData', 'new-chat'), { recursive: true });
+    const store = usageStore(home);
+    try {
+      store.prepare("INSERT INTO assistant_usage_events VALUES (NULL, 'new-chat', 'event-b', 'opus', 6000000000, ?)")
+        .run(new Date(Date.now() - 1000).toISOString());
+      vi.setSystemTime(Date.now() + 10_000);
+      await nextPoll();
+      for (const subscription of active.context.subscriptions) subscription.dispose();
+      await start({ storage, state: Object.fromEntries(active.state) });
+      await nextPoll();
+      expect(hover()).toContain(row('1. opus', '2', '5', '100%'));
+    } finally {
+      store.close();
+    }
   });
 });

@@ -1,6 +1,7 @@
 import { appendFile, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -11,7 +12,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 
 import * as fsPromises from 'node:fs/promises';
 
-import { addRequest, emptyTally, loadTally, saveTally, scanDebugLogs, topModels, type Tally } from '../src/models';
+import { addRequest, emptyTally, loadTally, saveTally, scanDebugLogs, scanHarness, topModels, type Tally } from '../src/models';
 
 const now = new Date(2026, 8, 23, 16).getTime();
 const at = (day: number, hour = 12, month = 9) => new Date(2026, month - 1, day, hour).getTime();
@@ -195,6 +196,35 @@ describe('scanning the debug logs', () => {
     await utimes(file, new Date(now), new Date(now));
     expect(await scanDebugLogs(root, restarted, read, now + 2)).toBe(true);
     expect(uses(restarted)).toEqual({ 'claude-opus-5': [9, 1] });
+  });
+
+  it('keeps credits saved by the old version when upgrading after VS Code trimmed the agent log', async () => {
+    const root = await user();
+    const data = join(root, 'User');
+    await mkdir(join(root, 'agentSessionData', 's'), { recursive: true });
+    await log(usage(data), '', 'host.jsonl', call('opus', 1, 3));
+    // The old version estimated 4 + 2 + 1 and saved the call IDs but no individual costs.
+    const tally = loadTally({ month: '2026-09', readAt: now,
+      models: { opus: { nano: 7e9, chats: ['host'] } },
+      seen: { host: ['00000001-0000', '00000002-0000', '00000003-0000'] },
+    }, now);
+    vi.stubEnv('COPILOT_HOME', root);
+    const db = new DatabaseSync(join(root, 'session-store.db'));
+    try {
+      db.exec('CREATE TABLE assistant_usage_events (id INTEGER PRIMARY KEY, session_id TEXT, event_id TEXT, model TEXT, total_nano_aiu INTEGER, created_at TEXT)');
+      const insert = db.prepare('INSERT INTO assistant_usage_events VALUES (NULL, ?, ?, ?, ?, ?)');
+      for (const [index, cost] of [4, 6, 1, 3].entries()) {
+        const { eventId, ts } = JSON.parse(call('opus', cost, index + 1));
+        insert.run('s', eventId, 'opus', cost * 1e9, ts);
+      }
+      await scanDebugLogs(data, tally, new Map(), now);
+      // Only the fourth call adds credits to the three saved by the previous version.
+      await scanHarness(data, tally, now);
+      expect(topModels(tally)).toEqual([{ model: 'opus', chats: 1, perChat: 10, share: 100 }]);
+    } finally {
+      db.close();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('starts a new tally in a new month, counting the lines of it that the last scan before midnight read', async () => {

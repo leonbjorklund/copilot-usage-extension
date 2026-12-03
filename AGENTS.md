@@ -1,12 +1,12 @@
 # Copilot Credits
 
-VS Code extension that shows the signed-in account's Copilot credit use in a status bar item and its hover. It reads Copilot's log files on this machine.
+VS Code extension that shows the signed-in account's Copilot credit use in a status bar item and its hover. It reads Copilot's local logs and session store.
 
 ## Project map
 
 - `src/extension.ts`: activation, polling, settings setup and the status bar item.
 - `src/quota.ts`: reads quota lines from Copilot Chat's output logs, assigns them to accounts, and does the today, month and pace math.
-- `src/models.ts`: tallies credits by model from Copilot's debug logs and VS Code's agent session usage logs.
+- `src/models.ts`: tallies credits by model from Copilot's logs and session store.
 - `src/hover.ts`: builds the hover's markdown and the daily bar images.
 - `test/`: Vitest tests, one file per source file.
 - `esbuild.js`: bundles `src/extension.ts` into `dist/extension.js`.
@@ -27,6 +27,7 @@ VS Code extension that shows the signed-in account's Copilot credit use in a sta
 - Quota: `<data>/logs/<session>/window<N>/exthost/GitHub.copilot-chat/GitHub Copilot Chat.log`, `[ChatQuota]` lines (Trace only)
 - Model credits: `debug-logs/<chat>/*.jsonl` under `<data>/User/workspaceStorage/<id>/GitHub.copilot-chat/` and `<data>/User/globalStorage/github.copilot-chat/`, `llm_request` lines
 - Agent sessions: `<data>/User/agentHostUsage/<session>.jsonl`, `modelCall` lines
+- Harness credits: `$COPILOT_HOME/session-store.db` (default `~/.copilot/session-store.db`), `assistant_usage_events` for sessions in `<data>/agentSessionData`. The SDK session and event ID identify a billed call.
 - Copilot Chat source: `resources/app/extensions/copilot/dist/extension.js` inside the VS Code install (on Windows under a `<commit>` folder)
 
 ## Working rules

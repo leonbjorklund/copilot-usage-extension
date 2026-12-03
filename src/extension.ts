@@ -6,7 +6,7 @@ import { basename, dirname, join } from 'node:path';
 import * as vscode from 'vscode';
 
 import { DARK, hoverMarkdown, LIGHT } from './hover';
-import { loadTally, saveTally, scanDebugLogs, topModels } from './models';
+import { loadTally, saveTally, scanDebugLogs, scanHarness, topModels } from './models';
 import { addReadings, assignAccounts, currentAccount, loadRecords, readLogs, statusText, type LogState, type Records } from './quota';
 
 const MODELS_KEY = 'models';
@@ -35,7 +35,10 @@ export function activate(context: vscode.ExtensionContext): void {
   // What the file holds, so a failed save is tried again on the next poll.
   let saved = JSON.stringify(records);
   const user = dirname(dirname(context.globalStorageUri.fsPath));
-  const tally = loadTally(context.globalState.get(MODELS_KEY), Date.now());
+  let sharedModels = context.globalState.get(MODELS_KEY);
+  let tally = loadTally(sharedModels, Date.now());
+  let modelsUnsaved = false;
+  let models = topModels(tally);
   const read = new Map<string, number>();
   let scanned = 0;
   // A reload keeps appending to the same log, so only lines since this extension host started
@@ -62,7 +65,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (item.text !== text) item.text = text;
     const kind = vscode.window.activeColorTheme.kind;
     const light = kind === vscode.ColorThemeKind.Light || kind === vscode.ColorThemeKind.HighContrastLight;
-    const markdown = hoverMarkdown(displayRecords, now, light ? LIGHT : DARK, topModels(tally), modelsNeedRestart);
+    const markdown = hoverMarkdown(displayRecords, now, light ? LIGHT : DARK, models, modelsNeedRestart);
     // Each assignment sends the window an update, so only a changed hover is sent.
     if ((item.tooltip as vscode.MarkdownString | undefined)?.value !== markdown) {
       item.tooltip = markdown === undefined
@@ -99,8 +102,23 @@ export function activate(context: vscode.ExtensionContext): void {
     try {
       if (Date.now() - scanned >= SCAN_MS) {
         scanned = Date.now();
-        if (await scanDebugLogs(user, tally, read, scanned)) {
-          await context.globalState.update(MODELS_KEY, saveTally(tally));
+        // Other windows can save credits for a chat that has since been deleted.
+        const latest = context.globalState.get(MODELS_KEY);
+        if (latest !== sharedModels) {
+          tally = loadTally(latest, scanned);
+          sharedModels = latest;
+          read.clear();
+        }
+        const changed = await scanDebugLogs(user, tally, read, scanned);
+        const billed = await scanHarness(user, tally, scanned);
+        models = topModels(tally);
+        modelsUnsaved ||= changed || billed;
+        // If another window saved during the scan, start from that version on the next scan.
+        if (modelsUnsaved && context.globalState.get(MODELS_KEY) === sharedModels) {
+          const saving = context.globalState.update(MODELS_KEY, saveTally(tally));
+          sharedModels = context.globalState.get(MODELS_KEY);
+          await saving;
+          modelsUnsaved = false;
         }
       }
     } catch {
