@@ -2,7 +2,7 @@
   "name": "copilot-usage-extension",
   "displayName": "Copilot Credits",
   "description": "Track GitHub Copilot credit usage in your status bar.",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "publisher": "leonbjorklund",
   "license": "MIT",
   "scripts": {
