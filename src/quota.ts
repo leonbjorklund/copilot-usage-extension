@@ -1,7 +1,7 @@
 import { open, readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 
-/** One `[ChatQuota]` value from Copilot Chat's output log, stamped with the log line's local time. */
+/** A Copilot balance stamped with the log line's local time. */
 export interface Reading {
   at: number;
   /** The monthly allowance in credits. */
@@ -46,11 +46,15 @@ interface WindowLog {
   traceAt?: number;
 }
 
-/** What has been read so far of one VS Code session's Copilot Chat logs. */
+/** What has been read so far of one VS Code session's logs. */
 export interface LogState {
   windows: Map<string, WindowLog>;
   /** Every account line seen, from all windows. */
   logins: Array<{ at: number; login: string | null }>;
+  /** Byte offsets by file ID, so a renamed agent host log keeps its offset. */
+  agentOffsets?: Map<bigint, number>;
+  /** First agent host timing line for each Codex or Claude turn. */
+  turnStarts?: Map<string, number>;
 }
 
 const DAYS_KEPT = 35;
@@ -93,10 +97,10 @@ export function toReading(at: unknown, value: unknown): Reading | undefined {
 }
 
 /**
- * Reads the lines each window's Copilot Chat log gained since the last call. A log that shrank
- * was emptied or rotated, so it is read again from its start.
+ * Reads new lines from every Copilot Chat window and the shared agent host log.
+ * A log that shrank was emptied or rotated, so it is read again from its start.
  */
-export async function readLogs(session: string, state: LogState): Promise<Found[]> {
+export async function readLogs(session: string, state: LogState, records: Records = {}): Promise<Found[]> {
   const found: Found[] = [];
   const names = await readdir(session).catch(() => []);
   for (const name of names.filter((name) => /^window\d+$/.test(name))) {
@@ -126,7 +130,102 @@ export async function readLogs(session: string, state: LogState): Promise<Found[
       // A missing or unreadable log is tried again on the next call.
     }
   }
+  const agents = names.filter((name) => /^agenthost(?:\.\d+)?\.log$/.test(name));
+  if (agents.length) await readAgentLogs(session, agents, state, records, found);
   return found;
+}
+
+/** A shared agent host has no window login. Only use one the windows agree on. */
+export function activeLogin(state: LogState): { login: string; since: number } | undefined {
+  let active: string | undefined;
+  for (const { login } of state.windows.values()) {
+    if (login === undefined) continue;
+    if (!login || (active && login !== active)) return;
+    active = login;
+  }
+  if (!active) return;
+  // Renewing the same token does not change ownership.
+  const switched = state.logins.reduce((at, line) => line.login !== active ? Math.max(at, line.at) : at, 0);
+  const since = state.logins.reduce((at, line) => line.at > switched ? Math.min(at, line.at) : at, Infinity);
+  return { login: active, since };
+}
+
+const TURN_TIMING = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) \[info\] \[AgentHostTurnTiming\] (.*)$/gm;
+const CODEX_RESPONSE = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) \[info\] \[CodexProxyService\] <<< CAPI response: status=2\d\d, contentType=.+?, headers=\[(.*)\]$/gm;
+
+/** Same premium headers, in the same order, as Copilot Chat's processQuotaHeaders. */
+function codexReading(at: number, headers: string): Reading | undefined {
+  const value = /(?:^|, )x-quota-snapshot-premium_models: ([^, ]+)/i.exec(headers)?.[1] ??
+    /(?:^|, )x-quota-snapshot-premium_interactions: ([^, ]+)/i.exec(headers)?.[1];
+  if (!value) return;
+  const fields = new URLSearchParams(value);
+  const quota = Number(fields.get("ent"));
+  const reset = Date.parse(fields.get("rst") ?? "");
+  if (!(quota > 0) || !fields.get("rem")?.trim() || !(reset > at)) return;
+  return toReading(at, {
+    quota, percentRemaining: Number(fields.get("rem")), additionalUsageUsed: Number(fields.get("ov")),
+    unlimited: false, resetDate: new Date(reset).toISOString(),
+  });
+}
+
+function readTurnStarts(text: string, state: LogState): void {
+  for (const [, stamp, payload] of text.matchAll(TURN_TIMING)) {
+    try {
+      const { provider, turnId } = JSON.parse(payload);
+      if ((provider !== "claude" && provider !== "codex") || typeof turnId !== "string") continue;
+      const starts = (state.turnStarts ??= new Map<string, number>());
+      const at = localTime(stamp);
+      if (Number.isFinite(at) && at < (starts.get(turnId) ?? Infinity)) starts.set(turnId, at);
+    } catch {
+      // Skip malformed timing lines without losing later headers.
+    }
+  }
+}
+
+async function readAgentLogs(
+  session: string, names: string[], state: LogState, records: Records, found: Found[],
+): Promise<void> {
+  const offsets = (state.agentOffsets ??= new Map<bigint, number>());
+  const active = activeLogin(state);
+  // When rotation has taken every token line, require a unique matching allowance and reset.
+  const login = active?.login ?? (state.logins.length ? undefined : currentAccount(records));
+  const saved = login && Object.hasOwn(records, login) ? records[login].at(-1) : undefined;
+  const unique = saved && Object.values(records).filter(list => list.at(-1)?.quota === saved.quota).length === 1;
+  let latest = saved;
+  for (const entry of found) {
+    if (login && (entry.login === login || (!active && entry.login === undefined)) &&
+      (!latest || entry.reading.at > latest.at)) latest = entry.reading;
+  }
+  // Read numbered copies oldest first, followed by agenthost.log.
+  const copy = (name: string) => Number(name.split(".")[1]) || 0;
+  for (const name of names.sort((a, b) => copy(b) - copy(a))) {
+    const file = join(session, name);
+    try {
+      const { ino, size } = await stat(file, { bigint: true });
+      const offset = offsets.get(ino) ?? 0;
+      if (offset === Number(size)) continue;
+      const { text, end } = await readLines(file, offset > size ? 0 : offset, Number(size));
+      offsets.set(ino, end);
+      readTurnStarts(text, state);
+      if (!login) continue;
+      for (const [, stamp, headers] of text.matchAll(CODEX_RESPONSE)) {
+        const at = localTime(stamp);
+        if (at < (active?.since ?? 0) || (latest && at <= latest.at)) continue;
+        const reading = codexReading(at, headers);
+        if (!reading) continue;
+        if (!active && (!unique || saved.quota !== reading.quota || resetAt(saved) !== resetAt(reading))) continue;
+        // A proxy can repeat an old balance. Never let it undo a newer charge.
+        if (latest && !newPeriod(latest, reading)) {
+          if (latest.quota !== reading.quota || used(reading) < used(latest)) continue;
+          if (used(reading) === used(latest) && localDay(latest.at) === localDay(at)) continue;
+        }
+        found.push({ login, reading });
+        latest = reading;
+      }
+    } catch {
+      // The next poll retries a busy or rotated file.
+    }
+  }
 }
 
 /** Reads the whole lines between two byte offsets; `end` is where the next read continues. */

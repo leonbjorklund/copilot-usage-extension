@@ -8,6 +8,7 @@ import * as vscode from 'vscode';
 import { DARK, hoverMarkdown, LIGHT } from './hover';
 import { loadTally, saveTally, scanDebugLogs, scanHarness, topModels } from './models';
 import { addReadings, assignAccounts, currentAccount, loadRecords, readLogs, statusText, type LogState, type Records } from './quota';
+import { scanSessions, withClaudeUsage } from './sessions';
 
 const MODELS_KEY = 'models';
 // The debug-log settings already turned on, or found with a user value.
@@ -59,7 +60,8 @@ export function activate(context: vscode.ExtensionContext): void {
     const now = Date.now();
     const login = logs.windows.get(windowName)?.login;
     // Prefer this window's account once it has quota; otherwise keep the latest account shown.
-    const displayRecords = login && Object.hasOwn(records, login) ? { [login]: records[login] } : records;
+    const account = login && Object.hasOwn(records, login) ? { [login]: records[login] } : records;
+    const displayRecords = withClaudeUsage(account, logs, tally, now);
     const noTrace = trace !== 'switched' && ownLogWritten() && (logs.windows.get(windowName)!.traceAt ?? 0) < hostStart;
     const text = statusText(displayRecords, now, noTrace ? (trace === 'other' ? 'trace' : 'restart') : undefined);
     if (item.text !== text) item.text = text;
@@ -80,7 +82,7 @@ export function activate(context: vscode.ExtensionContext): void {
   let disposed = false;
   const poll = async () => {
     try {
-      const found = await readLogs(session, logs);
+      const found = await readLogs(session, logs, records);
       // A Copilot Chat channel created after the switch would start at the old level, so wait until
       // this extension host's channel has written to the log.
       if (trace === undefined && ownLogWritten()) trace = await enableTrace();
@@ -111,8 +113,9 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         const changed = await scanDebugLogs(user, tally, read, scanned);
         const billed = await scanHarness(user, tally, scanned);
+        const sessions = await scanSessions(user, tally, scanned, logs.turnStarts, read);
         models = topModels(tally);
-        modelsUnsaved ||= changed || billed;
+        modelsUnsaved ||= changed || billed || sessions;
         // If another window saved during the scan, start from that version on the next scan.
         if (modelsUnsaved && context.globalState.get(MODELS_KEY) === sharedModels) {
           const saving = context.globalState.update(MODELS_KEY, saveTally(tally));

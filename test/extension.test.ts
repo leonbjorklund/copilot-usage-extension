@@ -137,7 +137,7 @@ async function start(options: Start = {}) {
   };
   contexts.push(context);
   activate(context as unknown as vscode.ExtensionContext);
-  return { state, log, context, root, storage };
+  return { state, log, context, root, storage, session };
 }
 
 function reading(at: number, percentRemaining: number, resetDate = RESET) {
@@ -172,6 +172,26 @@ async function nextPoll(): Promise<void> {
 }
 
 describe('status bar', () => {
+  it('shows pending Claude usage without saving it, then replaces it with a Codex balance', async () => {
+    fakeTimers(new Date(2026, 8, 23, 16));
+    const turns = { 'claude:/chat-a': { request_a: { costs: { opus: 800e9 } } } };
+    const { storage, session } = await start({
+      state: { models: { month: '2026-09', turns } },
+      logs: line('[info] Got Copilot token for leon', -2000) + quota(30, -1000),
+    });
+    await settled();
+    const agent = join(session, 'agenthost.log');
+    await writeFile(agent, line('[info] [AgentHostTurnTiming] {"provider":"claude","turnId":"request_a"}', -500));
+    await nextPoll();
+    expect(item.text).toBe('1% | 71%');
+    expect((await saved(storage)).leon.at(-1).percentRemaining).toBe(30);
+    await appendFile(agent, line('[info] [CodexProxyService] <<< CAPI response: status=200, contentType=text/event-stream, ' +
+      `headers=[x-quota-snapshot-premium_interactions: ent=80000&rem=28&rst=${encodeURIComponent(FAR_RESET)}]`));
+    await nextPoll();
+    expect(item.text).toBe('2% | 72%');
+    expect((await saved(storage)).leon.at(-1).percentRemaining).toBe(28);
+  });
+
   it('shows the saved numbers and their hover at once, on the right', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date(2026, 8, 23, 16));

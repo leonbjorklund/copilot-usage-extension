@@ -13,6 +13,13 @@ interface AgentSession {
 
 interface Charge { model: string; nano: number; event: string | null }
 
+export interface Turn {
+  /** Nano credits by model. Empty for undated turns already present in an older chat. */
+  costs: Record<string, number>;
+  /** Saved Codex token counts keep a later rate change from repricing an unchanged turn. */
+  tokens?: string;
+}
+
 /** This local month's model use across every account. */
 export interface Tally {
   /** The local month, like `2026-09`. */
@@ -25,6 +32,8 @@ export interface Tally {
   seen: Map<string, Set<string>>;
   /** Monthly SDK totals and the logged estimates they can replace, retained after chat deletion. */
   agents: Map<string, AgentSession>;
+  /** VS Code session URI -> turn ID -> nano credits by model. A turn is updated in place. */
+  turns: Map<string, Map<string, Turn>>;
 }
 
 // Large enough for most lines; a longer line doubles the read until it fits.
@@ -38,7 +47,7 @@ function monthOf(at: number): string {
 }
 
 export function emptyTally(now: number): Tally {
-  return { month: monthOf(now), readAt: 0, models: new Map(), seen: new Map(), agents: new Map() };
+  return { month: monthOf(now), readAt: 0, models: new Map(), seen: new Map(), agents: new Map(), turns: new Map() };
 }
 
 /**
@@ -310,6 +319,7 @@ export function saveTally(tally: Tally): unknown {
     readAt: tally.readAt,
     models: Object.fromEntries([...tally.models].map(([model, use]) => [model, { nano: use.nano, chats: [...use.chats] }])),
     seen: Object.fromEntries([...tally.seen].map(([chat, keys]) => [chat, [...keys]])),
+    turns: Object.fromEntries([...tally.turns].map(([uri, turns]) => [uri, Object.fromEntries(turns)])),
     agents: Object.fromEntries([...tally.agents].map(([id, log]) => [id,
       { chat: log.chat, calls: Object.fromEntries(log.calls), billed: Object.fromEntries(log.billed) }])),
   };
@@ -332,6 +342,17 @@ export function loadTally(value: unknown, now: number): Tally {
     }
   }
   for (const [chat, keys] of entries(saved.seen)) tally.seen.set(chat, new Set(strings(keys)));
+  for (const [uri, turns] of entries(saved.turns)) {
+    if (!/^(claude|codex):\/[\w-]+$/.test(uri)) continue;
+    const savedTurns = new Map<string, Turn>();
+    for (const [id, turn] of entries(turns)) {
+      if (!turn?.costs || typeof turn.costs !== 'object') continue;
+      const costs = Object.fromEntries(entries(turn.costs).filter(([model, nano]) =>
+        model && Number.isSafeInteger(nano) && nano > 0));
+      savedTurns.set(id, { costs, ...(typeof turn.tokens === 'string' && { tokens: turn.tokens }) });
+    }
+    tally.turns.set(uri, savedTurns);
+  }
   for (const [id, log] of entries(saved.agents)) {
     if (typeof log?.chat !== 'string') continue;
     const calls = new Map<string, { model: string; nano: number }>();
@@ -352,12 +373,20 @@ export interface ModelUse { model: string; chats: number; perChat: number; share
 /** The top 5 models by credits; none before any request. */
 export function topModels(tally: Tally): ModelUse[] {
   const models = new Map([...tally.models].map(([model, use]) => [model, { nano: use.nano, chats: new Set(use.chats) }]));
+  const add = (chat: string, model: string, nano: number) => {
+    const use = models.get(model) ?? { nano: 0, chats: new Set<string>() };
+    use.nano += nano;
+    use.chats.add(chat);
+    models.set(model, use);
+  };
   for (const { chat, billed } of tally.agents.values()) {
-    for (const [model, nano] of billed) {
-      const use = models.get(model) ?? { nano: 0, chats: new Set<string>() };
-      use.nano += nano;
-      use.chats.add(chat);
-      models.set(model, use);
+    for (const [model, nano] of billed) add(chat, model, nano);
+  }
+  for (const [uri, turns] of tally.turns) {
+    const chat = uri.split('/')[1];
+    if (tally.agents.has(chat) || tally.seen.has(chat)) continue;
+    for (const { costs } of turns.values()) {
+      for (const [model, nano] of Object.entries(costs)) add(chat, model, nano);
     }
   }
   const total = [...models.values()].reduce((sum, use) => sum + use.nano, 0);

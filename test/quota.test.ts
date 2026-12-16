@@ -1,4 +1,4 @@
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -130,6 +130,94 @@ describe("reading the session logs", () => {
   }
 
   const newState = (): LogState => ({ windows: new Map(), logins: [] });
+
+  const codex = (hour: number, fields: string, header = "premium_interactions") =>
+    `${stamp(time(23, hour))} [info] [CodexProxyService] <<< CAPI response: status=200, contentType=text/event-stream, ` +
+    `headers=[x-quota-snapshot-chat: ent=-1&rem=100, x-quota-snapshot-${header}: ${fields}&rst=${encodeURIComponent(RESET)}]\r\n`;
+
+  const codexBalance = { login: "leon", reading: reading(time(23, 10), 26.5) };
+
+  it("uses an unchanged first balance after a gap to measure today's Codex spend", async () => {
+    const root = await session();
+    await log(root, "window1", tokenLine(time(23, 8), "leon"));
+    const records = { leon: [reading(time(20, 12), 30)] };
+    await writeFile(join(root, "agenthost.log"), codex(9, "ent=80000&rem=30") +
+      codex(10, "ent=80000&rem=29"));
+    const found = await readLogs(root, newState(), records);
+    const now = time(23, 11);
+    expect(statusText(addReadings(records, assignAccounts(found, []), now), now)).toBe("1% | 71%");
+  });
+
+  it("reads Codex premium balances across rotation and waits for a complete line", async () => {
+    const root = await session();
+    await log(root, "window1", tokenLine(time(23, 8), "leon"));
+    const file = join(root, "agenthost.log");
+    const state = newState();
+    const next = codex(10, "ent=80000&rem=0&ov=120", "premium_models");
+    await writeFile(file, codex(9, "ent=80000&rem=26.5&ov=0") + next.slice(0, 40));
+    expect(await readLogs(root, state)).toEqual([{ login: "leon", reading: reading(time(23, 9), 26.5) }]);
+    await appendFile(file, next.slice(40));
+    await rename(file, join(root, "agenthost.1.log"));
+    await writeFile(file, codex(11, "ent=80000&rem=0&ov=250"));
+    expect(await readLogs(root, state)).toEqual([
+      { login: "leon", reading: reading(time(23, 10), 0, { additionalUsageUsed: 120 }) },
+      { login: "leon", reading: reading(time(23, 11), 0, { additionalUsageUsed: 250 }) },
+    ]);
+    expect(await readLogs(root, state)).toEqual([]);
+  });
+
+  it("rejects malformed, stale or repeated Codex balances and lines before an account switch", async () => {
+    const root = await session();
+    await log(root, "window1",
+      tokenLine(time(23, 7), "work") + tokenLine(time(23, 9), "leon") + tokenLine(time(23, 15), "leon"));
+    await writeFile(join(root, "agenthost.log"),
+      codex(8, "ent=80000&rem=12") + codex(10, "ent=80000&rem=26.5") +
+      codex(11, "ent=80000&rem=26.5") + codex(12, "ent=80000&rem=40") +
+      codex(13, "ent=80000&rem=") + codex(14, "ent=1500&rem=10"));
+    expect(await readLogs(root, newState())).toEqual([codexBalance]);
+  });
+
+  it("requires a unique matching plan after token lines rotate away", async () => {
+    const root = await session();
+    const file = await log(root, "window1", "");
+    const leon = [reading(time(23, 9), 30)];
+    const work = [reading(time(23, 7), 40)];
+    await writeFile(join(root, "agenthost.log"),
+      codex(8, "ent=80000&rem=29") + codex(10, "ent=80000&rem=26.5"));
+    expect(await readLogs(root, newState(), { leon, work })).toEqual([]);
+    const records = { leon, work: [reading(time(23, 7), 40, { quota: 1500 })] };
+    expect(await readLogs(root, newState(), records)).toEqual([codexBalance]);
+    await appendFile(file, quotaLine(time(23, 9, 30), 25));
+    expect(await readLogs(root, newState(), records)).toEqual([
+      { login: undefined, reading: reading(time(23, 9, 30), 25) },
+    ]);
+  });
+
+  it("only attributes shared Codex usage when windows agree on the login", async () => {
+    const root = await session();
+    await log(root, "window1", tokenLine(time(23, 8), "leon"));
+    const file = await log(root, "window2", tokenLine(time(23, 8), "work"));
+    const records = { leon: [reading(time(23, 8), 30)] };
+    await writeFile(join(root, "agenthost.log"), codex(10, "ent=80000&rem=26.5"));
+    expect(await readLogs(root, newState(), records)).toEqual([]);
+    await appendFile(file, tokenLine(time(23, 9), "devDeviceId"));
+    expect(await readLogs(root, newState(), records)).toEqual([]);
+    await appendFile(file, tokenLine(time(23, 9, 15), "leon"));
+    expect(await readLogs(root, newState(), records)).toEqual([codexBalance]);
+  });
+
+  it("keeps the first Claude and Codex turn timing even without an account", async () => {
+    const root = await session();
+    const line = (hour: number, provider: string, turnId: string) =>
+      `${stamp(time(23, hour))} [info] [AgentHostTurnTiming] ${JSON.stringify({ provider, turnId })}\r\n`;
+    await writeFile(join(root, "agenthost.1.log"), line(8, "claude", "request_a"));
+    await writeFile(join(root, "agenthost.log"),
+      line(9, "claude", "request_a") + `${stamp(time(23, 9))} [info] [AgentHostTurnTiming] {oops\r\n` +
+      line(10, "codex", "request_b") + line(11, "copilotcli", "other"));
+    const state = newState();
+    await readLogs(root, state);
+    expect(state.turnStarts).toEqual(new Map([["request_a", time(23, 8)], ["request_b", time(23, 10)]]));
+  });
 
   it("reads every window and names each reading after its window's latest account line", async () => {
     const root = await session();
