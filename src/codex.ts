@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 
 import type { Turn } from './models';
+import { readDatabase } from './sqlite';
 
 const PROXY = '@provider=vscode-proxy:';
 
@@ -15,22 +16,18 @@ function rate(value: unknown): value is number {
 export async function readCodexPrices(user: string): Promise<CodexPrices> {
   const prices: CodexPrices = new Map();
   try {
-    const { DatabaseSync } = await import('node:sqlite');
-    const db = new DatabaseSync(join(user, 'globalStorage', 'state.vscdb'), { readOnly: true });
-    try {
+    await readDatabase(join(user, 'globalStorage', 'state.vscdb'), db => {
       const row = db.prepare('SELECT value FROM ItemTable WHERE key = ?').get('chat.cachedLanguageModels.v2');
-      if (typeof row?.value !== 'string') return prices;
+      if (typeof row?.value !== 'string') return;
       const models = JSON.parse(row.value);
-      if (!Array.isArray(models)) return prices;
+      if (!Array.isArray(models)) return;
       for (const model of models) {
         const { vendor, id, inputCost, cacheCost, outputCost } = model?.metadata ?? {};
         if (vendor !== 'agent-host-codex' || typeof id !== 'string' || !id.startsWith(PROXY) ||
           !rate(inputCost) || !rate(outputCost)) continue;
         prices.set(id, { inputCost, cacheCost: rate(cacheCost) ? cacheCost : undefined, outputCost });
       }
-    } finally {
-      db.close();
-    }
+    });
   } catch {
     // VS Code may not have populated the cache yet, or the database may be busy.
   }

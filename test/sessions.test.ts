@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 
 import { readCodexPrices } from '../src/codex';
 import { emptyTally, loadTally, saveTally, topModels } from '../src/models';
@@ -16,6 +16,7 @@ const model = '@provider=vscode-proxy:astra';
 const roots: string[] = [];
 const databases: DatabaseSync[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   for (const db of databases.splice(0)) db.close();
   await Promise.all(roots.splice(0).map(path => rm(path, { recursive: true, force: true })));
 });
@@ -23,6 +24,7 @@ afterEach(async () => {
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'copilot-credits-'));
   roots.push(root);
+  vi.stubEnv('COPILOT_HOME', root);
   const user = join(root, 'User');
   const storage = join(user, 'globalStorage');
   async function open(path: string, file: string) {
@@ -50,7 +52,13 @@ async function fixture() {
       { metadata: { ...metadata, id: model + '-invalid', outputCost: '4000' } },
     ]));
   }
-  return { user, session, setRates };
+  async function receipts() {
+    const db = await open(root, 'session-store.db');
+    db.exec('CREATE TABLE assistant_usage_events (session_id TEXT, event_id TEXT, created_at TEXT)');
+    return (id: string, event: string, at: number) =>
+      db.prepare('INSERT INTO assistant_usage_events VALUES (?, ?, ?)').run(id, event, new Date(at).toISOString());
+  }
+  return { user, session, setRates, receipts };
 }
 
 const tokens = (inputTokens: number, cachedTokens = 0) =>
@@ -66,6 +74,34 @@ function logins(): LogState {
   };
 }
 
+it('dates regular Copilot balances by the billed SDK call and retries a late receipt', async () => {
+  const { user, session, receipts } = await fixture();
+  const bill = await receipts();
+  const write = await session('copilotcli', 'host');
+  const resetDate = '2026-10-01T00:00:00Z';
+  const snapshot = (eventId: string, remainingPercentage: number) => ({ _meta: {
+    'vscode.modelCall': { sdkSessionId: 'sdk', eventId },
+    quotaSnapshots: { premium_interactions: {
+      entitlementRequests: 90000, isUnlimitedEntitlement: false, remainingPercentage, resetDate, overage: 12,
+    } },
+  } });
+  write('one', snapshot('first', 3.8));
+  write('two', snapshot('last', 0));
+  write('invalid', snapshot('first', -1));
+  (await session('copilotcli', 'external', month, 1))('other', snapshot('first', 1));
+  bill('host', 'first', now - 900);
+  bill('sdk', 'first', now - 600);
+  bill('other', 'last', now - 200);
+  const tally = emptyTally(now);
+  const read = new Map<string, number>();
+  const scan = () => scanSessions(user, tally, now, logins(), read);
+  const first = { at: now - 600, quota: 90000, unlimited: false, percentRemaining: 3.8, resetDate };
+  expect(await scan()).toEqual({ changed: false, readings: [first] });
+  bill('sdk', 'last', now - 100);
+  expect((await scan()).readings).toContainEqual({ ...first, at: now - 100, percentRemaining: 0, additionalUsageUsed: 12 });
+  expect(topModels(tally)).toEqual([]);
+});
+
 it('updates a Claude turn in place and adds only new charges to the displayed balance', async () => {
   const { user, session } = await fixture();
   const write = await session('claude', 'a');
@@ -75,12 +111,12 @@ it('updates a Claude turn in place and adds only new charges to the displayed ba
   write('invalid', usage(-10));
   const logs = logins();
   const tally = emptyTally(now);
-  await scanSessions(user, tally, now, logs.turnStarts);
+  await scanSessions(user, tally, now, logs);
   expect(statusText(withClaudeUsage(records, logs, tally, now), now)).toBe('1% | 91%');
   write('recent', usage(30));
-  await scanSessions(user, tally, now, logs.turnStarts);
+  await scanSessions(user, tally, now, logs);
   const restored = loadTally(JSON.parse(JSON.stringify(saveTally(tally))), now);
-  expect(await scanSessions(user, restored, now, logs.turnStarts)).toBe(false);
+  expect((await scanSessions(user, restored, now, logs)).changed).toBe(false);
   expect(topModels(restored)).toEqual([{ model: 'claude-opus-5.5', chats: 1, perChat: 80, share: 100 }]);
   expect(statusText(withClaudeUsage(records, logs, restored, now), now)).toBe('3% | 93%');
 });
@@ -106,7 +142,7 @@ it('uses standard Copilot rates for Codex and preserves the estimate when prices
   const write = await session('codex', 'a');
   const tally = emptyTally(now);
   write('recent', tokens(1000));
-  expect(await scanSessions(user, tally, now)).toBe(false);
+  expect((await scanSessions(user, tally, now)).changed).toBe(false);
   setRates(1000);
   expect(await readCodexPrices(user)).toEqual(new Map([[model, { inputCost: 1000, outputCost: 5000 }]]));
   await scanSessions(user, tally, now);
@@ -114,7 +150,7 @@ it('uses standard Copilot rates for Codex and preserves the estimate when prices
   await scanSessions(user, tally, now);
   const restored = loadTally(saveTally(tally), now);
   setRates(2000);
-  expect(await scanSessions(user, restored, now)).toBe(false);
+  expect((await scanSessions(user, restored, now)).changed).toBe(false);
   expect(topModels(restored)).toEqual([{ model: 'astra', chats: 1, perChat: 2000, share: 100 }]);
   expect(withClaudeUsage(records, logins(), restored, now)).toBe(records);
 });
@@ -129,7 +165,7 @@ it('excludes external sessions and prior months while tracking new turns in resu
   (await session('copilotcli', 'c'))('another', usage(40));
   const tally = emptyTally(now);
   const starts = new Map([['old', month - 500], ['current', month + 100]]);
-  await scanSessions(user, tally, now, starts);
+  await scanSessions(user, tally, now, { ...logins(), turnStarts: starts });
   const restored = loadTally(JSON.parse(JSON.stringify(saveTally(tally))), now);
   write('new', usage(10));
   await scanSessions(user, restored, now);
@@ -146,8 +182,8 @@ it('retries a missing cache price without waiting for another turn', async () =>
   await utimes(file, new Date(now), new Date(now));
   const later = now + 60_000;
   setRates(1000);
-  expect(await scanSessions(user, tally, later, undefined, read)).toBe(false);
+  expect((await scanSessions(user, tally, later, undefined, read)).changed).toBe(false);
   setRates(1000, 200);
-  expect(await scanSessions(user, tally, later, undefined, read)).toBe(true);
+  expect((await scanSessions(user, tally, later, undefined, read)).changed).toBe(true);
   expect(topModels(tally)[0].perChat).toBe(0.6);
 });

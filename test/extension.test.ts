@@ -530,6 +530,42 @@ describe('model use', () => {
     await nextPoll();
   }
 
+  it('updates the saved balance from regular Copilot even when Chat repeats its old balance', async () => {
+    fakeTimers(new Date(2026, 8, 23, 16));
+    const now = Date.now();
+    const store = usageStore(await folder());
+    store.prepare('INSERT INTO assistant_usage_events VALUES (NULL, ?, ?, ?, ?, ?)')
+      .run('sdk', 'event', 'astra', 12e9, new Date(now).toISOString());
+    store.close();
+    const { root, storage, log } = await start({
+      logs: line('[info] Got Copilot token for leon', -2000) + quota(5.4, -1000),
+    });
+    await settled();
+    const catalog = new DatabaseSync(join(root, 'User', 'globalStorage', 'agent-host.db'));
+    catalog.exec(`CREATE TABLE sessions_v2 AS SELECT 'copilotcli:/host' session_uri, 'copilotcli' provider,
+      0 external, ${now} start_time, ${now} modified_time`);
+    catalog.close();
+    const path = join(root, 'agentSessionData', 'host');
+    await mkdir(path, { recursive: true });
+    const db = new DatabaseSync(join(path, 'session.db'));
+    db.exec('CREATE TABLE turn_usage (usage TEXT)');
+    db.prepare('INSERT INTO turn_usage VALUES (?)').run(JSON.stringify({ _meta: {
+      'vscode.modelCall': { sdkSessionId: 'sdk', eventId: 'event' },
+      quotaSnapshots: { premium_models: {
+        entitlementRequests: 80000, isUnlimitedEntitlement: false, remainingPercentage: 3.8, resetDate: FAR_RESET,
+      } },
+    } }));
+    db.close();
+    // Chat can repeat the old balance both before and after the slower session scan.
+    await appendFile(log, quota(5.4, 1));
+    await nextModelScan();
+    expect(item.text).toBe('1.6% | 96.2%');
+    await appendFile(log, quota(5.4));
+    await nextPoll();
+    expect(item.text).toBe('1.6% | 96.2%');
+    expect((await saved(storage)).leon.at(-1)).toEqual(reading(now, 3.8, FAR_RESET));
+  });
+
   it('shows billed harness calls in their VS Code sessions, including calls also written to the agent log', async () => {
     fakeTimers(new Date(2026, 8, 23, 16));
     const home = await folder();

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   addReadings,
+  addSessionReadings,
   assignAccounts,
   dailyUsed,
   formatNumber,
@@ -433,6 +434,38 @@ describe("accounts", () => {
 
 describe("saved record", () => {
   const now = time(23, 12);
+
+  it("uses only advances for the signed-in account and its current allowance", () => {
+    const logs: LogState = {
+      windows: new Map([["window1", { size: 1, login: "leon" }]]),
+      logins: [{ login: "work", at: time(23, 7) }, { login: "leon", at: time(23, 9) }],
+    };
+    const records = { leon: [reading(time(23, 6), 30)] };
+    const advance = reading(time(23, 10), 25, { resetDate: RESET.replace(".000", "") });
+    const balances = [
+      reading(time(23, 8), 5), reading(time(23, 9), 20, { quota: 1500 }),
+      reading(time(23, 9), 10, { resetDate: "2026-11-01T00:00:00Z" }),
+      reading(time(23, 11), 25), advance, reading(time(23, 11, 30), 28), reading(time(23, 13), 1),
+    ];
+    const updated = addSessionReadings(records, logs, balances, now);
+    expect(updated.leon).toEqual([...records.leon, advance]);
+    expect(statusText(updated, now)).toBe("5% | 75%");
+    logs.windows.set("window2", { size: 1, login: "work" });
+    expect(addSessionReadings(records, logs, balances, now)).toEqual(records);
+  });
+
+  it("accepts a reset from regular Copilot and ignores a late balance from the expired month", () => {
+    const reset = Date.parse(RESET);
+    const logs: LogState = {
+      windows: new Map([["window1", { size: 1, login: "leon" }]]),
+      logins: [{ login: "leon", at: reset - 5000 }],
+    };
+    const before = reading(reset - 1000, 0, { additionalUsageUsed: 50 });
+    const after = reading(reset + 1000, 99, { resetDate: "2026-11-01T00:00:00Z" });
+    const late = reading(reset + 2000, 0);
+    const updated = addSessionReadings({ leon: [before] }, logs, [after, late], reset + 3000);
+    expect(updated.leon).toEqual([before, after]);
+  });
 
   it("keeps each account's earliest reading and the last reading of each day", () => {
     const records = addReadings(

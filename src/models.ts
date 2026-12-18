@@ -2,7 +2,8 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 
-import { readLines } from './quota';
+import { parseLogLine, readLines } from './quota';
+import { readDatabase } from './sqlite';
 
 interface AgentSession {
   chat: string;
@@ -55,14 +56,7 @@ export function emptyTally(now: number): Tally {
  * `debug-logs/<chat>/` folder, whose every file counts. Returns whether the tally changed.
  */
 export function addRequest(tally: Tally, chat: string, line: string): boolean {
-  let entry: unknown;
-  try {
-    entry = JSON.parse(line);
-  } catch {
-    // A line cut by Copilot's trimming is not a request.
-    return false;
-  }
-  const { type, ts, spanId, attrs } = (entry ?? {}) as { [key: string]: unknown };
+  const { type, ts, spanId, attrs } = parseLogLine(line);
   const { model, copilotUsageNanoAiu: nano } = (attrs ?? {}) as { [key: string]: unknown };
   if (type !== 'llm_request' || typeof ts !== 'number' || typeof spanId !== 'string' || typeof model !== 'string' ||
     typeof nano !== 'number') return false;
@@ -82,14 +76,7 @@ function addAgentCalls(tally: Tally, chat: string, text: string): boolean {
   let turn = 0;
   const calls = new Set<string>();
   for (const line of text.split('\n')) {
-    let entry: unknown;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      // The line VS Code is still writing.
-      continue;
-    }
-    const { kind, model, ts, eventId, sdkSessionId, totalNanoAiu } = (entry ?? {}) as { [key: string]: unknown };
+    const { kind, model, ts, eventId, sdkSessionId, totalNanoAiu } = parseLogLine(line);
     if (kind !== 'modelCall' || typeof model !== 'string' || typeof ts !== 'string' || typeof eventId !== 'string' ||
       calls.has(eventId)) continue;
     calls.add(eventId);
@@ -111,16 +98,20 @@ function addAgentCalls(tally: Tally, chat: string, text: string): boolean {
   return changed;
 }
 
+function addModelUsage(models: Tally['models'], chat: string, model: string, nano: number): void {
+  const use = models.get(model) ?? { nano: 0, chats: new Set<string>() };
+  use.nano += nano;
+  use.chats.add(chat);
+  models.set(model, use);
+}
+
 /** Counts a request of this month with a cost once per chat and key. Returns whether the tally changed. */
 function count(tally: Tally, chat: string, at: number, key: string, model: string, nano: number): boolean {
   if (monthOf(at) !== tally.month || !model || !(nano > 0 && Number.isFinite(nano))) return false;
   const seen = tally.seen.get(chat) ?? new Set();
   if (seen.has(key)) return false;
   tally.seen.set(chat, seen.add(key));
-  const use = tally.models.get(model) ?? { nano: 0, chats: new Set() };
-  use.nano += nano;
-  tally.models.set(model, use);
-  use.chats.add(chat);
+  addModelUsage(tally.models, chat, model, nano);
   return true;
 }
 
@@ -241,15 +232,16 @@ function additionalCredits(tally: Tally, session: AgentSession, charges: Charge[
   return billed;
 }
 
+export function sessionStorePath(): string {
+  return join(process.env.COPILOT_HOME || join(homedir(), '.copilot'), 'session-store.db');
+}
+
 /** Read the harness's billed calls, including subagents and compaction. Keep the totals if VS Code deletes a chat. */
 export async function scanHarness(user: string, tally: Tally, now: number): Promise<boolean> {
   try {
     const sessions = await readdir(join(user, '..', 'agentSessionData'));
     if (!sessions.length) return false;
-    const { DatabaseSync } = await import('node:sqlite');
-    const home = process.env.COPILOT_HOME || join(homedir(), '.copilot');
-    const db = new DatabaseSync(join(home, 'session-store.db'), { readOnly: true });
-    try {
+    return await readDatabase(sessionStorePath(), db => {
       const date = new Date(now);
       const start = new Date(date.getFullYear(), date.getMonth(), 1);
       // A 0.1.3 tally can outlive its log and only identifies calls by their shortened UUID.
@@ -303,9 +295,7 @@ export async function scanHarness(user: string, tally: Tally, now: number): Prom
         }
       }
       return changed;
-    } finally {
-      db.close();
-    }
+    });
   } catch {
     // Older harnesses have no usage table. A busy store is tried again on the next scan.
     return false;
@@ -373,20 +363,14 @@ export interface ModelUse { model: string; chats: number; perChat: number; share
 /** The top 5 models by credits; none before any request. */
 export function topModels(tally: Tally): ModelUse[] {
   const models = new Map([...tally.models].map(([model, use]) => [model, { nano: use.nano, chats: new Set(use.chats) }]));
-  const add = (chat: string, model: string, nano: number) => {
-    const use = models.get(model) ?? { nano: 0, chats: new Set<string>() };
-    use.nano += nano;
-    use.chats.add(chat);
-    models.set(model, use);
-  };
   for (const { chat, billed } of tally.agents.values()) {
-    for (const [model, nano] of billed) add(chat, model, nano);
+    for (const [model, nano] of billed) addModelUsage(models, chat, model, nano);
   }
   for (const [uri, turns] of tally.turns) {
     const chat = uri.split('/')[1];
     if (tally.agents.has(chat) || tally.seen.has(chat)) continue;
     for (const { costs } of turns.values()) {
-      for (const [model, nano] of Object.entries(costs)) add(chat, model, nano);
+      for (const [model, nano] of Object.entries(costs)) addModelUsage(models, chat, model, nano);
     }
   }
   const total = [...models.values()].reduce((sum, use) => sum + use.nano, 0);

@@ -170,15 +170,11 @@ function codexReading(at: number, headers: string): Reading | undefined {
 
 function readTurnStarts(text: string, state: LogState): void {
   for (const [, stamp, payload] of text.matchAll(TURN_TIMING)) {
-    try {
-      const { provider, turnId } = JSON.parse(payload);
-      if ((provider !== "claude" && provider !== "codex") || typeof turnId !== "string") continue;
-      const starts = (state.turnStarts ??= new Map<string, number>());
-      const at = localTime(stamp);
-      if (Number.isFinite(at) && at < (starts.get(turnId) ?? Infinity)) starts.set(turnId, at);
-    } catch {
-      // Skip malformed timing lines without losing later headers.
-    }
+    const { provider, turnId } = parseLogLine(payload);
+    if ((provider !== "claude" && provider !== "codex") || typeof turnId !== "string") continue;
+    const starts = (state.turnStarts ??= new Map<string, number>());
+    const at = localTime(stamp);
+    if (Number.isFinite(at) && at < (starts.get(turnId) ?? Infinity)) starts.set(turnId, at);
   }
 }
 
@@ -214,11 +210,7 @@ async function readAgentLogs(
         const reading = codexReading(at, headers);
         if (!reading) continue;
         if (!active && (!unique || saved.quota !== reading.quota || resetAt(saved) !== resetAt(reading))) continue;
-        // A proxy can repeat an old balance. Never let it undo a newer charge.
-        if (latest && !newPeriod(latest, reading)) {
-          if (latest.quota !== reading.quota || used(reading) < used(latest)) continue;
-          if (used(reading) === used(latest) && localDay(latest.at) === localDay(at)) continue;
-        }
+        if (latest && !advances(latest, reading)) continue;
         found.push({ login, reading });
         latest = reading;
       }
@@ -242,6 +234,16 @@ export async function readLines(
   return { text: buffer.toString("utf8", 0, last + 1), end: from + last + 1 };
 }
 
+/** A partial or malformed log line has no usable fields. */
+export function parseLogLine(line: string): Record<string, unknown> {
+  try {
+    const data = JSON.parse(line);
+    return data && typeof data === "object" ? data : {};
+  } catch {
+    return {};
+  }
+}
+
 /** A date and time without an offset parses as local time. */
 function localTime(stamp: string): number {
   return Date.parse(stamp.replace(" ", "T"));
@@ -260,12 +262,8 @@ function parse(text: string, window: WindowLog, state: LogState, found: Found[])
       state.logins.push({ at, login: window.login });
       continue;
     }
-    try {
-      const reading = toReading(at, JSON.parse(payload));
-      if (reading) found.push({ login: window.login, reading });
-    } catch {
-      // A payload that is not JSON is skipped.
-    }
+    const reading = toReading(at, parseLogLine(payload));
+    if (reading) found.push({ login: window.login, reading });
   }
 }
 
@@ -297,6 +295,34 @@ function localDay(at: number, offset = 0): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate() + offset).getTime();
 }
 
+/** A delayed receipt can show more use than a later Chat line. Only keep repeats to open a new day. */
+function advances(latest: Reading, reading: Reading): boolean {
+  if (newPeriod(latest, reading)) return true;
+  if (latest.quota !== reading.quota) return false;
+  const delta = used(reading) - used(latest);
+  return delta > 0 || (delta === 0 && localDay(reading.at) > localDay(latest.at));
+}
+
+/** Regular Copilot snapshots have no login. Match the active account and its allowance before saving. */
+export function addSessionReadings(records: Records, logs: LogState, readings: Reading[], now: number): Records {
+  if (!readings.length) return records;
+  const active = activeLogin(logs);
+  if (!active || !Object.hasOwn(records, active.login)) return records;
+  const { login, since } = active;
+  let latest = records[login].at(-1);
+  if (!latest || latest.unlimited || latest.quota <= 0) return records;
+  const added = [];
+  for (const reading of readings.sort((a, b) => a.at - b.at)) {
+    if (reading.at < since || reading.at > now || reading.unlimited || reading.quota !== latest.quota) continue;
+    if (!reading.resetDate || !(resetAt(reading) > now)) continue;
+    if (resetAt(reading) !== resetAt(latest) && !newPeriod(latest, reading)) continue;
+    if (!advances(latest, reading)) continue;
+    added.push({ login, reading });
+    latest = reading;
+  }
+  return added.length ? addReadings(records, added, now) : records;
+}
+
 /**
  * Keeps each account's earliest reading, the last of each local day, the first after a missing day
  * and both sides of a monthly reset, for 35 days, plus the newest older reading while newer ones
@@ -312,13 +338,19 @@ export function addReadings(
   const next: Records = {};
   for (const login of new Set([...Object.keys(records), ...added.map((entry) => entry.login)])) {
     const saved = Object.hasOwn(records, login) ? records[login] : [];
-    const readings = [
+    const combined = [
       ...saved,
       ...added.filter((entry) => entry.login === login).map((entry) => entry.reading),
-    ]
-      .filter((reading) => reading.at <= now)
-      .sort((a, b) => a.at - b.at)
-      .filter((reading, index, sorted) => index === 0 || reading.at !== sorted[index - 1].at);
+    ].sort((a, b) => a.at - b.at);
+    const readings: Reading[] = [];
+    for (const reading of combined) {
+      const last = readings.at(-1);
+      if (reading.at > now || reading.at === last?.at) continue;
+      // Chat can repeat a cached balance after a session already reported higher use.
+      if (last && last.quota === reading.quota && last.resetDate &&
+        resetAt(last) === resetAt(reading) && reading.at < resetAt(last) && used(reading) < used(last)) continue;
+      readings.push(reading);
+    }
     const recent = readings.findIndex((reading) => reading.at >= cutoff);
     if (recent < 0) continue;
     const all = readings.slice(Math.max(0, recent - 1));

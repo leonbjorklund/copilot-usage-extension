@@ -1,10 +1,31 @@
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 
 import { codexTurn, readCodexPrices, type CodexPrices } from './codex';
-import type { Tally, Turn } from './models';
-import { activeLogin, currentAccount, type LogState, type Reading, type Records } from './quota';
+import { sessionStorePath, type Tally, type Turn } from './models';
+import { activeLogin, currentAccount, toReading, type LogState, type Reading, type Records } from './quota';
+import { readDatabase } from './sqlite';
+
+/** A regular Copilot turn keeps its last quota snapshot. Only the matching SDK call dates it. */
+function readBalances(db: DatabaseSync, callTime: StatementSync, readings: Reading[]): void {
+  for (const { usage } of db.prepare('SELECT usage FROM turn_usage').iterate()) {
+    if (typeof usage !== 'string') continue;
+    let meta;
+    try { meta = JSON.parse(usage)?._meta; } catch { continue; }
+    const call = meta?.['vscode.modelCall'];
+    const snapshots = meta?.quotaSnapshots;
+    const balance = snapshots?.premium_models ?? snapshots?.premium_interactions;
+    if (!balance || typeof call?.sdkSessionId !== 'string' || typeof call.eventId !== 'string') continue;
+    const time = callTime.get(call.sdkSessionId, call.eventId)?.created_at;
+    if (typeof time !== 'string') continue;
+    const reading = toReading(Date.parse(time), {
+      quota: balance.entitlementRequests, percentRemaining: balance.remainingPercentage,
+      unlimited: balance.isUnlimitedEntitlement, additionalUsageUsed: balance.overage, resetDate: balance.resetDate,
+    });
+    if (reading) readings.push(reading);
+  }
+}
 
 /** Claude reports a cumulative cost, including calls made earlier in this turn. */
 function claudeTurn(usage: { model?: unknown; _meta?: { copilotUsage?: { totalNanoAiu?: number } } }, previous?: Turn): Turn | undefined {
@@ -50,28 +71,35 @@ function readTurns(db: DatabaseSync, turns: Map<string, Turn>, prices: CodexPric
  * disappears. Only read sessions created by the agent host, not discovered standalone CLI chats.
  */
 export async function scanSessions(user: string, tally: Tally, now: number,
-  starts?: Map<string, number>, read = new Map<string, number>()): Promise<boolean> {
+  logs?: LogState, read = new Map<string, number>()): Promise<{ changed: boolean; readings: Reading[] }> {
   const date = new Date(now);
   const month = new Date(date.getFullYear(), date.getMonth(), 1).getTime();
+  const active = logs && activeLogin(logs);
+  const readings: Reading[] = [];
+  let store: DatabaseSync | undefined;
   let changed = false;
   try {
     const { DatabaseSync } = await import('node:sqlite');
-    const catalog = new DatabaseSync(join(user, 'globalStorage', 'agent-host.db'), { readOnly: true });
-    let sessions;
-    try {
-      sessions = catalog.prepare(`SELECT session_uri, start_time, modified_time FROM sessions_v2
-        WHERE provider IN ('claude','codex') AND external = 0 AND modified_time >= ?`).all(month);
-    } finally {
-      catalog.close();
-    }
+    const sessions = await readDatabase(join(user, 'globalStorage', 'agent-host.db'), catalog =>
+      catalog.prepare(`SELECT session_uri, start_time, modified_time FROM sessions_v2
+        WHERE external = 0 AND ((provider IN ('claude','codex') AND modified_time >= ?)
+          OR (provider = 'copilotcli' AND modified_time >= ?))`).all(month, active?.since ?? null));
     let prices: CodexPrices | undefined;
+    let callTime: StatementSync;
     for (const { session_uri: uri, start_time: start, modified_time: modified } of sessions) {
       if (typeof uri !== 'string' || typeof start !== 'number' || start > now) continue;
-      const match = /^(claude|codex):\/([\w-]+)$/.exec(uri);
+      const match = /^(claude|codex|copilotcli):\/([\w-]+)$/.exec(uri);
       if (!match) continue;
       const [, provider, id] = match;
       const file = join(user, '..', 'agentSessionData', id, 'session.db');
       try {
+        // A receipt can arrive after the turn was written, even if the file timestamp is unchanged.
+        if (provider === 'copilotcli') {
+          store ??= new DatabaseSync(sessionStorePath(), { readOnly: true });
+          callTime ??= store.prepare('SELECT created_at FROM assistant_usage_events WHERE session_id = ? AND event_id = ?');
+          await readDatabase(file, db => readBalances(db, callTime, readings));
+          continue;
+        }
         // A running chat can write usage to the SQLite journal before updating the catalog.
         const [main, wal] = await Promise.all([stat(file), stat(file + '-wal').catch(() => undefined)]);
         const stamp = Math.max(Number(modified), main.mtimeMs, wal?.mtimeMs ?? 0);
@@ -79,23 +107,20 @@ export async function scanSessions(user: string, tally: Tally, now: number,
         const rates = provider === 'codex' ? (prices ??= await readCodexPrices(user)) : undefined;
         const turns = tally.turns.get(uri) ?? new Map<string, Turn>();
         const baseline = start < month && !tally.turns.has(uri);
-        const db = new DatabaseSync(file, { readOnly: true });
-        try {
-          const result = readTurns(db, turns, rates, month, baseline, starts);
-          if (turns.size || baseline) tally.turns.set(uri, turns);
-          if (result.changed || baseline) changed = true;
-          if (!result.missingPrice) read.set(file, stamp);
-        } finally {
-          db.close();
-        }
+        const result = await readDatabase(file, db => readTurns(db, turns, rates, month, baseline, logs?.turnStarts));
+        if (turns.size || baseline) tally.turns.set(uri, turns);
+        if (result.changed || baseline) changed = true;
+        if (!result.missingPrice) read.set(file, stamp);
       } catch {
         // A missing or busy chat must not prevent the next one from updating.
       }
     }
   } catch {
     // Older versions have no agent catalog. Retry on the next scan.
+  } finally {
+    store?.close();
   }
-  return changed;
+  return { changed, readings };
 }
 
 /**

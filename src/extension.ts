@@ -7,7 +7,7 @@ import * as vscode from 'vscode';
 
 import { DARK, hoverMarkdown, LIGHT } from './hover';
 import { loadTally, saveTally, scanDebugLogs, scanHarness, topModels } from './models';
-import { addReadings, assignAccounts, currentAccount, loadRecords, readLogs, statusText, type LogState, type Records } from './quota';
+import { addReadings, addSessionReadings, assignAccounts, currentAccount, loadRecords, readLogs, statusText, type LogState, type Records } from './quota';
 import { scanSessions, withClaudeUsage } from './sessions';
 
 const MODELS_KEY = 'models';
@@ -113,9 +113,10 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         const changed = await scanDebugLogs(user, tally, read, scanned);
         const billed = await scanHarness(user, tally, scanned);
-        const sessions = await scanSessions(user, tally, scanned, logs.turnStarts, read);
+        const sessions = await scanSessions(user, tally, scanned, logs, read);
+        records = addSessionReadings(records, logs, sessions.readings, scanned);
         models = topModels(tally);
-        modelsUnsaved ||= changed || billed || sessions;
+        modelsUnsaved ||= changed || billed || sessions.changed;
         // If another window saved during the scan, start from that version on the next scan.
         if (modelsUnsaved && context.globalState.get(MODELS_KEY) === sharedModels) {
           const saving = context.globalState.update(MODELS_KEY, saveTally(tally));
