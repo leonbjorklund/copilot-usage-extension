@@ -48,7 +48,7 @@ describe('requests', () => {
     expect(uses(tally)).toEqual({ 'claude-opus-5': [10, 2], 'gpt-6-astra': [2, 1] });
   });
 
-  it('skips free, failed, other-month and malformed lines', () => {
+  it('skips free, other-month and malformed lines', () => {
     const tally = emptyTally(now);
     const lines = [
       request('gpt-4o-mini-2024-07-18', 0), request('claude-opus-5', undefined), request('claude-opus-5', 4, at(31, 23, 8)),

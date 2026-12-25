@@ -197,7 +197,7 @@ describe("graph", () => {
       '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="25">' +
         '<rect y="24" width="14" height="1" fill="#454545"/></svg>',
     );
-    expect(svg(bars[21])).not.toContain('rx="1"');
+    expect(svg(bars[21])).toBe(svg(bars[0]));
   });
 
   it("draws equal striped placeholders for a gap and keeps the return day's observed bar", () => {

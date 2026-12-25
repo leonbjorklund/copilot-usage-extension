@@ -60,10 +60,15 @@ import { DARK, hoverMarkdown, LIGHT } from '../src/hover';
 const RESET = '2026-10-01T00:00:00.000Z';
 const FAR_RESET = '2999-01-01T00:00:00.000Z';
 const roots: string[] = [];
-const contexts: Array<{ subscriptions: Array<{ dispose(): void }> }> = [];
+type TestContext = { subscriptions: Array<{ dispose(): void }> };
+const contexts: TestContext[] = [];
+
+function dispose(context: TestContext) {
+  for (const subscription of context.subscriptions) subscription.dispose();
+}
 
 afterEach(async () => {
-  for (const context of contexts.splice(0)) for (const subscription of context.subscriptions) subscription.dispose();
+  for (const context of contexts.splice(0)) dispose(context);
   vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.clearAllMocks();
@@ -124,7 +129,7 @@ async function start(options: Start = {}) {
   }
   const state = new Map<string, unknown>(Object.entries(options.state ?? {}));
   const context = {
-    subscriptions: [] as Array<{ dispose(): void }>,
+    subscriptions: [] as TestContext['subscriptions'],
     globalStorageUri: { fsPath: storage },
     logUri: { fsPath: join(session, 'window1', 'exthost', 'leonbjorklund.copilot-usage-extension') },
     globalState: {
@@ -296,7 +301,7 @@ describe('status bar', () => {
     const storage = join(await folder(), 'globalStorage');
     const first = await start({ storage, logs: line('[info] Got Copilot token for leon-work', -2000) + quota(26.6, -1000) });
     await vi.waitFor(() => expect(item.text).toBe('0% | 73.4%'));
-    for (const subscription of first.context.subscriptions) subscription.dispose();
+    dispose(first.context);
     item.text = '';
     // The other profile keeps its own globalState, and its window has written no Copilot Chat log yet.
     await start({ storage, logs: null });
@@ -369,7 +374,7 @@ describe('status bar', () => {
     await nextPoll();
     expect(await exists(file)).toBe(false);
     expect(item.sets).toBe(sets);
-    for (const subscription of context.subscriptions) subscription.dispose();
+    dispose(context);
     await appendFile(log, quota(26.5));
     expect(vi.getTimerCount()).toBe(0);
     expect(await exists(file)).toBe(false);
@@ -379,7 +384,7 @@ describe('status bar', () => {
     fakeTimers();
     const request = JSON.stringify({ ts: Date.now(), spanId: '1', type: 'llm_request', attrs: { model: 'm', copilotUsageNanoAiu: 1e9 } });
     const { context } = await start({ debugLogs: { [join('workspaceStorage', 'abc', 'GitHub.copilot-chat', 'debug-logs', 'a', 'main.jsonl')]: `${request}\n` } });
-    for (const subscription of context.subscriptions) subscription.dispose();
+    dispose(context);
     // The running poll ends by saving what its debug-log scan counted.
     await vi.waitFor(() => expect(context.globalState.update).toHaveBeenCalledWith('models', expect.anything()));
     await new Promise((resolve) => setImmediate(resolve));
@@ -600,7 +605,7 @@ describe('model use', () => {
       expect(hover()).toContain(row('1. opus', '2', '6', '66.7%'));
 
       // VS Code can remove a session's usage log before the next reload.
-      for (const subscription of context.subscriptions) subscription.dispose();
+      dispose(context);
       const restart = await start({ state: { models: state.get('models') } });
       for (const id of ['sdk-a', 'sdk-b']) await mkdir(join(restart.root, 'agentSessionData', id), { recursive: true });
       await nextModelScan();
@@ -697,7 +702,7 @@ describe('model use', () => {
     await nextPoll();
     expect(hover()).toContain(section);
     const saved = first.state.get('models');
-    for (const subscription of first.context.subscriptions) subscription.dispose();
+    dispose(first.context);
     item.tooltip = undefined;
     await start({ records, state: { models: JSON.parse(JSON.stringify(saved)) } });
     expect(hover()).toContain(section);
@@ -743,7 +748,7 @@ describe('model use', () => {
 
       store.exec("DELETE FROM assistant_usage_events WHERE session_id = 'chat-a'");
       await rm(session, { recursive: true });
-      for (const subscription of context.subscriptions) subscription.dispose();
+      dispose(context);
       await start({ storage, state: Object.fromEntries(state) });
       await nextPoll();
       expect(hover()).toContain(billed);
@@ -774,7 +779,7 @@ describe('model use', () => {
         .run(new Date(Date.now() - 1000).toISOString());
       vi.setSystemTime(Date.now() + 10_000);
       await nextPoll();
-      for (const subscription of active.context.subscriptions) subscription.dispose();
+      dispose(active.context);
       await start({ storage, state: Object.fromEntries(active.state) });
       await nextPoll();
       expect(hover()).toContain(row('1. opus', '2', '5', '100%'));

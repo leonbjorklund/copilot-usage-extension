@@ -495,8 +495,10 @@ describe("saved record", () => {
       reading(time(23, 11), 26.5),
     ].map((entry) => ({ login: "leon", reading: entry }));
     const records = addReadings({}, added, now);
-    expect(addReadings(records, added, now)).toEqual(records);
-    expect(addReadings(records, added.slice(1), now)).toEqual(records);
+    const expected = { leon: [reading(time(22, 9), 28), reading(time(23, 11), 26.5)] };
+    expect(records).toEqual(expected);
+    expect(addReadings(records, added, now)).toEqual(expected);
+    expect(addReadings(records, added.slice(1), now)).toEqual(expected);
   });
 
   it("drops readings older than 35 days or stamped in the future, and accounts left empty", () => {

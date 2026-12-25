@@ -8,7 +8,7 @@ VS Code extension that shows the signed-in account's Copilot credit use in a sta
 - `src/quota.ts`: reads quota lines from Copilot Chat's output logs, assigns them to accounts, and does the today, month and pace math.
 - `src/models.ts`: tallies credits by model from Copilot's logs and session store.
 - `src/hover.ts`: builds the hover's markdown and the daily bar images.
-- `test/`: Vitest tests, one file per source file.
+- `test/` contains the Vitest suites.
 - `esbuild.js`: bundles `src/extension.ts` into `dist/extension.js`.
 
 ## Commands
