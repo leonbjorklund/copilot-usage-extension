@@ -7,6 +7,12 @@ import { sessionStorePath, type Tally, type Turn } from './models';
 import { activeLogin, currentAccount, toReading, type LogState, type Reading, type Records } from './quota';
 import { readDatabase } from './sqlite';
 
+/** VS Code names a chat database folder after the URI authority and path, joined by a dash. */
+function chatFolder(resource: string): string | undefined {
+  const chat = /^ahp-chat:\/\/([\w-]+)\/([\w-]+)$/.exec(resource);
+  return chat ? `${chat[1]}-${chat[2]}` : /^copilotcli:\/([\w-]+)$/.exec(resource)?.[1];
+}
+
 /** A regular Copilot turn keeps its last quota snapshot. Only the matching SDK call dates it. */
 function readBalances(db: DatabaseSync, callTime: StatementSync, readings: Reading[]): void {
   for (const { usage } of db.prepare('SELECT usage FROM turn_usage').iterate()) {
@@ -80,18 +86,30 @@ export async function scanSessions(user: string, tally: Tally, now: number,
   let changed = false;
   try {
     const { DatabaseSync } = await import('node:sqlite');
-    const sessions = await readDatabase(join(user, 'globalStorage', 'agent-host.db'), catalog =>
-      catalog.prepare(`SELECT session_uri, start_time, modified_time FROM sessions_v2
+    const sessions = await readDatabase(join(user, 'globalStorage', 'agent-host.db'), catalog => {
+      const rows = catalog.prepare(`SELECT session_uri, start_time, modified_time FROM sessions_v2
         WHERE external = 0 AND ((provider IN ('claude','codex') AND modified_time >= ?)
-          OR (provider = 'copilotcli' AND modified_time >= ?))`).all(month, active?.since ?? null));
+          OR (provider = 'copilotcli' AND modified_time >= ?))`).all(month, active?.since ?? null);
+      // Newer VS Code versions store additional chats and forks in separate databases.
+      if (!active || !catalog.prepare("SELECT 1 FROM sqlite_master WHERE name = 'chats_v2'").get()) return rows;
+      const chats = catalog.prepare(`SELECT DISTINCT storage_resource FROM chats_v2
+        WHERE owner_session_uri = ? AND tombstoned = 0 AND storage_resource <> owner_session_uri`);
+      return rows.flatMap(row => {
+        const uri = row.session_uri;
+        if (typeof uri !== 'string' || !uri.startsWith('copilotcli:/')) return [row];
+        return [row, ...chats.all(uri).map(chat => ({ ...row, ...chat }))];
+      });
+    });
     let prices: CodexPrices | undefined;
     let callTime: StatementSync;
-    for (const { session_uri: uri, start_time: start, modified_time: modified } of sessions) {
+    for (const { session_uri: uri, start_time: start, modified_time: modified, storage_resource: chat } of sessions) {
       if (typeof uri !== 'string' || typeof start !== 'number' || start > now) continue;
       const match = /^(claude|codex|copilotcli):\/([\w-]+)$/.exec(uri);
       if (!match) continue;
       const [, provider, id] = match;
-      const file = join(user, '..', 'agentSessionData', id, 'session.db');
+      const folder = typeof chat === 'string' ? chatFolder(chat) : id;
+      if (!folder) continue;
+      const file = join(user, '..', 'agentSessionData', folder, 'session.db');
       try {
         // A receipt can arrive after the turn was written, even if the file timestamp is unchanged.
         if (provider === 'copilotcli') {

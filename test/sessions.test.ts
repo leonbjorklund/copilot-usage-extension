@@ -37,6 +37,9 @@ async function fixture() {
   catalog.exec('CREATE TABLE sessions_v2 (session_uri TEXT, provider TEXT, external INTEGER, start_time INTEGER, modified_time INTEGER)');
   async function session(provider: string, id: string, start = month, external = 0) {
     catalog.prepare('INSERT INTO sessions_v2 VALUES (?, ?, ?, ?, ?)').run(provider + ':/' + id, provider, external, start, now);
+    return turns(id);
+  }
+  async function turns(id: string) {
     const db = await open(join(root, 'agentSessionData', id), 'session.db');
     db.exec('CREATE TABLE turn_usage (turn_id TEXT PRIMARY KEY, usage TEXT)');
     return (turn: string, data: unknown) =>
@@ -58,7 +61,7 @@ async function fixture() {
     return (id: string, event: string, at: number) =>
       db.prepare('INSERT INTO assistant_usage_events VALUES (?, ?, ?)').run(id, event, new Date(at).toISOString());
   }
-  return { user, session, setRates, receipts };
+  return { user, session, setRates, receipts, catalog, turns };
 }
 
 const tokens = (inputTokens: number, cachedTokens = 0) =>
@@ -74,17 +77,19 @@ function logins(): LogState {
   };
 }
 
-it('dates regular Copilot balances by the billed SDK call and retries a late receipt', async () => {
-  const { user, session, receipts } = await fixture();
-  const bill = await receipts();
-  const write = await session('copilotcli', 'host');
-  const resetDate = '2026-10-01T00:00:00Z';
-  const snapshot = (eventId: string, remainingPercentage: number) => ({ _meta: {
-    'vscode.modelCall': { sdkSessionId: 'sdk', eventId },
+const resetDate = '2026-10-01T00:00:00Z';
+const snapshot = (eventId: string, remainingPercentage: number, sdkSessionId = 'sdk') =>
+  ({ _meta: {
+    'vscode.modelCall': { sdkSessionId, eventId },
     quotaSnapshots: { premium_interactions: {
       entitlementRequests: 90000, isUnlimitedEntitlement: false, remainingPercentage, resetDate, overage: 12,
     } },
   } });
+
+it('dates regular Copilot balances by the billed SDK call and retries a late receipt', async () => {
+  const { user, session, receipts } = await fixture();
+  const bill = await receipts();
+  const write = await session('copilotcli', 'host');
   write('one', snapshot('first', 3.8));
   write('two', snapshot('last', 0));
   write('invalid', snapshot('first', -1));
@@ -100,6 +105,27 @@ it('dates regular Copilot balances by the billed SDK call and retries a late rec
   bill('sdk', 'last', now - 100);
   expect((await scan()).readings).toContainEqual({ ...first, at: now - 100, percentRemaining: 0, additionalUsageUsed: 12 });
   expect(topModels(tally)).toEqual([]);
+});
+
+it('reads the original Copilot chat and its linked chats, skipping deleted chats', async () => {
+  const { user, session, receipts, catalog, turns } = await fixture();
+  const bill = await receipts();
+  const original = await session('copilotcli', 'host');
+  const owner = 'copilotcli:/host';
+  const encoded = Buffer.from(owner).toString('base64url');
+  catalog.exec('CREATE TABLE chats_v2 (owner_session_uri TEXT, storage_resource TEXT, tombstoned INTEGER)');
+  const link = catalog.prepare('INSERT INTO chats_v2 VALUES (?, ?, ?)');
+  link.run(owner, owner, 0);
+  link.run(owner, 'ahp-chat://fork/' + encoded, 0);
+  link.run(owner, 'ahp-chat://deleted/' + encoded, 1);
+  original('one', snapshot('call', 1.4, 'first'));
+  (await turns('fork-' + encoded))('two', snapshot('call', 0.2, 'second'));
+  (await turns('deleted-' + encoded))('three', snapshot('call', 0, 'deleted'));
+  bill('first', 'call', now - 600);
+  bill('second', 'call', now - 200);
+  bill('deleted', 'call', now - 100);
+  const { readings } = await scanSessions(user, emptyTally(now), now, logins());
+  expect(readings.map(r => r.percentRemaining).sort()).toEqual([0.2, 1.4]);
 });
 
 it('updates a Claude turn in place and adds only new charges to the displayed balance', async () => {
